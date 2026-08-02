@@ -845,10 +845,21 @@ class DefaultModelLoader(BaseModelLoader):
 
         for _, module in model.named_modules():
             from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-            if isinstance(module, FusedMoE) and not getattr(module, "process_lk_moe_already_called", False):
+
+            is_fused_moe = isinstance(module, FusedMoE)
+            lk_moe_processed = is_fused_moe and getattr(
+                module, "process_lk_moe_already_called", False
+            )
+            if is_fused_moe and not lk_moe_processed:
                 module.process_weights_after_loading()
             quant_method = getattr(module, "quant_method", None)
-            if quant_method is not None:
+            # Skip the quant-method repack for lk_moe-offloaded layers: the
+            # lk_moe CPU copy was built from the raw checkpoint weights (scales
+            # come from the checkpoint), so repacking afterwards only wastes GPU
+            # time/memory and must not run after the weights were cleaned.
+            if quant_method is not None and (
+                not is_fused_moe or module.is_gpu_resident_layer
+            ):
                 # When quant methods need to process weights after loading
                 # (for repacking, quantizing, etc), they expect parameters
                 # to be on the global target device. This scope is for the
@@ -856,8 +867,8 @@ class DefaultModelLoader(BaseModelLoader):
                 # parameters onto device for processing and back off after.
                 with device_loading_context(module, target_device):
                     quant_method.process_weights_after_loading(module)
-            if isinstance(module, FusedMoE) and not getattr(module, "process_lk_moe_already_called", False):
-                module.clean_weights_after_loading() 
+            if is_fused_moe and not lk_moe_processed:
+                module.clean_weights_after_loading()
                 setattr(module, "process_lk_moe_already_called", True)
 
 

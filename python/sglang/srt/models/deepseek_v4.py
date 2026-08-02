@@ -2593,6 +2593,48 @@ class DeepseekV4ForCausalLM(nn.Module):
                 self_attn.indexer.compressor.apply_ape_hotfix()
             layer.refresh_mhc_norm_weight_cache()
 
+    def _find_lk_moe_ready_layer(self, layer_id: Optional[int]):
+        """Return the offloaded FusedMoE of a main-model layer, or None."""
+        if layer_id is None or not hasattr(self.model, "start_layer"):
+            return None
+        if not (self.model.start_layer <= layer_id < self.model.end_layer):
+            return None
+        layer = self.model.layers[layer_id - self.model.start_layer]
+        moe = getattr(getattr(layer, "mlp", None), "experts", None)
+        if not isinstance(moe, FusedMoE) or moe.is_gpu_resident_layer:
+            return None
+        return moe
+
+    def _maybe_process_lk_moe_ready_layer(
+        self, layer_id: Optional[int], futures, params_dict
+    ):
+        """B1: process + clean an offloaded MoE layer as soon as its weight
+        stream segment ends, bounding peak GPU VRAM to one layer in flight.
+
+        Weight loads are async (CPU tensors dispatched to the executor), so the
+        layer's tensors are only *submitted* when its stream segment ends; the
+        drain makes them fully loaded before we build the lk_moe CPU copy.
+        params_dict holds strong refs to every parameter, so drop this layer's
+        entries there too, otherwise clean_weights_after_loading's delattr
+        would not actually release the GPU memory.
+        """
+        for future in concurrent.futures.as_completed(futures):
+            future.result()
+        moe = self._find_lk_moe_ready_layer(layer_id)
+        if moe is None or getattr(moe, "process_lk_moe_already_called", False):
+            return
+        moe.process_weights_after_loading()
+        moe.clean_weights_after_loading()
+        setattr(moe, "process_lk_moe_already_called", True)
+        moe_prefix = None
+        for fqn, mod in self.named_modules():
+            if mod is moe:
+                moe_prefix = fqn + "."
+                break
+        if moe_prefix is not None:
+            for key in [k for k in params_dict if k.startswith(moe_prefix)]:
+                params_dict.pop(key, None)
+
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(
         name: str,
@@ -2782,6 +2824,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         with concurrent.futures.ThreadPoolExecutor() as executor:
             futures = []
             weight_names = []
+            prev_layer_id = None
             for name, loaded_weight in weights:
                 if (
                     _FP8_WO_A_GEMM
@@ -2805,6 +2848,14 @@ class DeepseekV4ForCausalLM(nn.Module):
                     )
 
                     layer_id = get_layer_id(name)
+                    if not is_nextn and layer_id != prev_layer_id:
+                        # B1: process + clean the previous layer's offloaded MoE
+                        # as soon as its weight segment ends, so peak GPU VRAM
+                        # stays bounded to one layer in flight.
+                        self._maybe_process_lk_moe_ready_layer(
+                            prev_layer_id, futures, params_dict
+                        )
+                        prev_layer_id = layer_id
                     if (
                         layer_id is not None
                         and hasattr(self.model, "start_layer")
@@ -3025,6 +3076,12 @@ class DeepseekV4ForCausalLM(nn.Module):
                 except Exception as e:
                     e.add_note(f"{name=} {loaded_weight.shape=}")
                     raise
+
+            if not is_nextn:
+                # B1: flush the last layer (no boundary follows it in the stream).
+                self._maybe_process_lk_moe_ready_layer(
+                    prev_layer_id, futures, params_dict
+                )
 
             for future in concurrent.futures.as_completed(futures):
                 future.result()
